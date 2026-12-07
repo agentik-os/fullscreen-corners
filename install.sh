@@ -28,7 +28,6 @@ cat > "$APP/Contents/Info.plist" <<PL
   <key>CFBundleVersion</key><string>2</string>
   <key>LSMinimumSystemVersion</key><string>14.0</string>
   <key>LSUIElement</key><true/>
-  <key>LSBackgroundOnly</key><true/>
 </dict></plist>
 PL
 codesign --force --sign - "$APP" >/dev/null 2>&1
