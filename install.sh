@@ -47,5 +47,7 @@ cat > "$PLIST" <<PL
 </dict></plist>
 PL
 launchctl bootstrap "gui/$(id -u)" "$PLIST"
-touch "$APP"   # refresh the Finder icon cache
+# Register with LaunchServices so Finder, Spotlight and Login Items show the icon.
+/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f -R -trusted "$APP" || true
+touch "$APP"
 echo "Installed and running: $APP (starts at every login, in the background)"
