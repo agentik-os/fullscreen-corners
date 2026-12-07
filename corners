@@ -1,11 +1,12 @@
 #!/bin/zsh
 # Tune FullscreenCorners live:  corners radius 14 | corners curve circular|continuous
-#                               corners everywhere on|off | corners on|off | corners status
+#                               corners everywhere on|off | corners displays on|off | corners on|off | corners status
 D=com.agentik.fullscreen-corners
 case "${1:-status}" in
   radius)     defaults write $D radius -float "$2" ;;
   curve)      defaults write $D curve "$2" ;;
   everywhere) [[ $2 == on ]] && defaults write $D onlyFullscreen -bool false || defaults write $D onlyFullscreen -bool true ;;
+  displays)   [[ $2 == on ]] && defaults write $D displays -bool true || defaults write $D displays -bool false ;;
   on)         defaults write $D enabled -bool true ;;
   off)        defaults write $D enabled -bool false ;;
   status)     defaults read $D 2>/dev/null || echo "defaults: radius 12, curve continuous, full screen only";

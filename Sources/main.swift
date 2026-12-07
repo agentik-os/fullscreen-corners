@@ -13,6 +13,7 @@ struct Settings: Equatable {
     var continuous = true             // Apple "squircle" curve vs circular arc
     var onlyFullscreen = true         // false = also on normal desktops
     var enabled = true
+    var displays = false              // round all 4 corners of displays without a notch
 
     static func load() -> Settings {
         let d = UserDefaults.standard   // bundle id == domain
@@ -21,6 +22,7 @@ struct Settings: Equatable {
         if let c = d.string(forKey: "curve") { s.continuous = c != "circular" }
         if let f = d.object(forKey: "onlyFullscreen") as? Bool { s.onlyFullscreen = f }
         if let e = d.object(forKey: "enabled") as? Bool { s.enabled = e }
+        if let x = d.object(forKey: "displays") as? Bool { s.displays = x }
         return s
     }
 }
@@ -73,7 +75,7 @@ extension NSScreen {
 func cornerExtent(radius r: CGFloat, continuous: Bool) -> CGFloat { continuous ? ceil(1.52866483 * r) : ceil(r) }
 
 final class CornerView: NSView {
-    enum Side { case left, right }
+    enum Side { case left, right, bottomLeft, bottomRight }
     let side: Side
     var radius: CGFloat = 12 { didSet { needsDisplay = true } }
     var continuous = true { didSet { needsDisplay = true } }
@@ -114,9 +116,13 @@ final class CornerView: NSView {
         path.closeSubpath()
         // Note: the wedge is the region between the curve and the corner point.
         // For the arc case addArc draws the curve; the wedge closes via (w, 0).
-        if side == .left {
+        if side == .left || side == .bottomLeft {
             ctx.translateBy(x: w, y: 0)
             ctx.scaleBy(x: -1, y: 1)
+        }
+        if side == .bottomLeft || side == .bottomRight {
+            ctx.translateBy(x: 0, y: bounds.height)
+            ctx.scaleBy(x: 1, y: -1)
         }
         ctx.addPath(path)
         ctx.setFillColor(NSColor.black.cgColor)
@@ -149,6 +155,8 @@ final class CornerWindow: NSPanel {
     }
     override var canBecomeKey: Bool { false }
     override var canBecomeMain: Bool { false }
+    // AppKit pushes windows out from under the menu bar; corners must sit exactly where we put them.
+    override func constrainFrameRect(_ frameRect: NSRect, to screen: NSScreen?) -> NSRect { frameRect }
 }
 
 /// One pair of corners bound to one space (created while that space is active).
@@ -181,10 +189,37 @@ final class SpaceCorners {
     func close() { left.orderOut(nil); right.orderOut(nil); left.close(); right.close() }
 }
 
+/// Four corners at the physical edges of a display without a notch (external
+/// monitors, older Macs): on every space, above the menu bar.
+final class DisplayCorners {
+    let windows: [CornerWindow] = [.left, .right, .bottomLeft, .bottomRight].map { CornerWindow(side: $0) }
+    init() {
+        for w in windows {
+            w.collectionBehavior = [.canJoinAllSpaces, .stationary, .fullScreenAuxiliary, .ignoresCycle]
+            w.level = NSWindow.Level(rawValue: Int(CGWindowLevelForKey(.screenSaverWindow)))
+        }
+    }
+    func show(on screen: NSScreen, settings s: Settings) {
+        let e = cornerExtent(radius: s.radius, continuous: s.continuous)
+        let f = screen.frame
+        for w in windows {
+            let x = (w.corner.side == .left || w.corner.side == .bottomLeft) ? f.minX : f.maxX - e
+            let y = (w.corner.side == .left || w.corner.side == .right) ? f.maxY - e : f.minY
+            if w.corner.radius != s.radius { w.corner.radius = s.radius }
+            if w.corner.continuous != s.continuous { w.corner.continuous = s.continuous }
+            let frame = NSRect(x: x, y: y, width: e, height: e)
+            if w.frame != frame { w.setFrame(frame, display: true) }
+            if !w.isVisible { w.orderFrontRegardless() }
+        }
+    }
+    func close() { windows.forEach { $0.orderOut(nil); $0.close() } }
+}
+
 // MARK: - Controller
 
 final class Controller: NSObject, NSApplicationDelegate {
     var pairs: [Int: SpaceCorners] = [:]       // keyed by space ID
+    var displayCorners: [CGDirectDisplayID: DisplayCorners] = [:]
     var timer: Timer?
     var asleep = false
 
@@ -273,7 +308,18 @@ final class Controller: NSObject, NSApplicationDelegate {
             p.close(); pairs[id] = nil
         }
         guard s.enabled else {
-            pairs.values.forEach { $0.close() }; pairs.removeAll(); setPolling(false); return
+            pairs.values.forEach { $0.close() }; pairs.removeAll()
+            displayCorners.values.forEach { $0.close() }; displayCorners.removeAll()
+            setPolling(false); return
+        }
+        // Displays without a notch: optional rounded corners on all four edges.
+        let flat = s.displays ? screens.filter { $0.safeAreaInsets.top == 0 } : []
+        let flatIDs = Set(flat.map(\.displayID))
+        for (id, d) in displayCorners where !flatIDs.contains(id) { d.close(); displayCorners[id] = nil }
+        for screen in flat {
+            let d = displayCorners[screen.displayID] ?? DisplayCorners()
+            displayCorners[screen.displayID] = d
+            d.show(on: screen, settings: s)
         }
         // Settings changes (radius, everywhere off) apply to pairs on other spaces too.
         let activeIDs = Set(current.values.map(\.id))
@@ -288,7 +334,7 @@ final class Controller: NSObject, NSApplicationDelegate {
         var windows: [[String: Any]]?
         for screen in screens {
             guard let uuid = screen.uuidString, let sp = current[uuid] else { continue }
-            let wanted = sp.fullscreen || !s.onlyFullscreen
+            let wanted = (sp.fullscreen || !s.onlyFullscreen) && !flatIDs.contains(screen.displayID)
             if !wanted { if let p = pairs[sp.id] { p.close(); pairs[sp.id] = nil }; continue }
             if windows == nil {
                 windows = (CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID)
