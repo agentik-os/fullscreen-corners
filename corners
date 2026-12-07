@@ -1,0 +1,15 @@
+#!/bin/zsh
+# Tune FullscreenCorners live:  corners radius 14 | corners curve circular|continuous
+#                               corners everywhere on|off | corners on|off | corners status
+D=com.agentik.fullscreen-corners
+case "${1:-status}" in
+  radius)     defaults write $D radius -float "$2" ;;
+  curve)      defaults write $D curve "$2" ;;
+  everywhere) [[ $2 == on ]] && defaults write $D onlyFullscreen -bool false || defaults write $D onlyFullscreen -bool true ;;
+  on)         defaults write $D enabled -bool true ;;
+  off)        defaults write $D enabled -bool false ;;
+  status)     defaults read $D 2>/dev/null || echo "defaults: radius 12, curve continuous, full screen only";
+              launchctl print "gui/$(id -u)/$D" 2>/dev/null | grep -E "state|pid" | head -2; exit 0 ;;
+  *) sed -n 2,3p "$0"; exit 1 ;;
+esac
+osascript -l JavaScript -e 'ObjC.import("Foundation"); $.NSDistributedNotificationCenter.defaultCenter.postNotificationNameObjectUserInfoDeliverImmediately("com.agentik.fullscreen-corners.reload", $(), $(), true)' >/dev/null 2>&1 || true
