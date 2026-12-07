@@ -2,7 +2,8 @@
 // apps (just under the menu bar / notch strip) so they match the physical
 // rounded bottom corners of the display. Black pixels = OLED pixels off.
 // Invisible: no Dock icon, no menu bar icon, ignores the mouse, hidden from
-// screenshots and screen recordings.
+// screenshots and screen recordings. Corners are created for every full-screen
+// space at once and pinned to it, so they never depend on which app has focus.
 
 import AppKit
 
@@ -31,33 +32,75 @@ struct Settings: Equatable {
 
 private typealias MainConnFn = @convention(c) () -> Int32
 private typealias CopySpacesFn = @convention(c) (Int32) -> Unmanaged<CFArray>?
-private let cgs: (conn: Int32, copy: CopySpacesFn)? = {
+private typealias SpacesForWindowsFn = @convention(c) (Int32, Int32, CFArray) -> Unmanaged<CFArray>?
+private typealias WindowsSpacesFn = @convention(c) (Int32, CFArray, CFArray) -> Void
+
+private struct CGS {
+    let conn: Int32
+    let copy: CopySpacesFn
+    let spacesFor: SpacesForWindowsFn?
+    let add: WindowsSpacesFn?
+    let remove: WindowsSpacesFn?
+}
+private let cgs: CGS? = {
     guard let h = dlopen("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics", RTLD_NOW),
           let a = dlsym(h, "CGSMainConnectionID"), let b = dlsym(h, "CGSCopyManagedDisplaySpaces") else { return nil }
-    return (unsafeBitCast(a, to: MainConnFn.self)(), unsafeBitCast(b, to: CopySpacesFn.self))
+    return CGS(conn: unsafeBitCast(a, to: MainConnFn.self)(),
+               copy: unsafeBitCast(b, to: CopySpacesFn.self),
+               spacesFor: dlsym(h, "CGSCopySpacesForWindows").map { unsafeBitCast($0, to: SpacesForWindowsFn.self) },
+               add: dlsym(h, "CGSAddWindowsToSpaces").map { unsafeBitCast($0, to: WindowsSpacesFn.self) },
+               remove: dlsym(h, "CGSRemoveWindowsFromSpaces").map { unsafeBitCast($0, to: WindowsSpacesFn.self) })
 }()
 
-struct CurrentSpace { let id: Int; let fullscreen: Bool }
+/// One space of one display. Type 4 = full-screen app space (single app or Split View).
+struct SpaceInfo {
+    let id: Int
+    let display: String        // display UUID
+    let fullscreen: Bool
+    let current: Bool
+    let pids: Set<pid_t>       // apps that own a full-screen space
+}
 
-/// Current space of every display, keyed by display UUID. Type 4 = full-screen app space.
-func currentSpaces() -> [String: CurrentSpace] {
-    guard let cgs, let arr = cgs.copy(cgs.conn)?.takeRetainedValue() as? [[String: Any]] else { return [:] }
-    var out: [String: CurrentSpace] = [:]
+/// Every space of every display, in Mission Control order.
+func managedSpaces() -> [SpaceInfo] {
+    guard let cgs, let arr = cgs.copy(cgs.conn)?.takeRetainedValue() as? [[String: Any]] else { return [] }
+    var out: [SpaceInfo] = []
     for d in arr {
-        guard let id = d["Display Identifier"] as? String, let cur = d["Current Space"] as? [String: Any],
-              let sid = (cur["ManagedSpaceID"] as? Int) ?? (cur["id64"] as? Int) else { continue }
-        out[id] = CurrentSpace(id: sid, fullscreen: (cur["type"] as? Int) == 4)
+        guard let display = d["Display Identifier"] as? String else { continue }
+        let cur = d["Current Space"] as? [String: Any]
+        let curID = (cur?["ManagedSpaceID"] as? Int) ?? (cur?["id64"] as? Int)
+        for sp in (d["Spaces"] as? [[String: Any]]) ?? [] {
+            guard let id = (sp["ManagedSpaceID"] as? Int) ?? (sp["id64"] as? Int) else { continue }
+            var pids = Set<pid_t>()
+            if let p = sp["pid"] as? Int { pids.insert(pid_t(p)) }
+            let tiles = ((sp["TileLayoutManager"] as? [String: Any])?["TileSpaces"] as? [[String: Any]]) ?? []
+            for t in tiles { if let p = t["pid"] as? Int { pids.insert(pid_t(p)) } }
+            out.append(SpaceInfo(id: id, display: display, fullscreen: (sp["type"] as? Int) == 4,
+                                 current: id == curID, pids: pids))
+        }
     }
     return out
 }
 
-/// Every space ID that still exists (to drop corners of closed full-screen spaces).
-func allSpaceIDs() -> Set<Int> {
-    guard let cgs, let arr = cgs.copy(cgs.conn)?.takeRetainedValue() as? [[String: Any]] else { return [] }
-    var out = Set<Int>()
-    for d in arr { for sp in (d["Spaces"] as? [[String: Any]]) ?? [] {
-        if let i = (sp["ManagedSpaceID"] as? Int) ?? (sp["id64"] as? Int) { out.insert(i) } } }
-    return out
+/// Spaces a window of ours is attached to.
+func spaces(ofWindow id: Int) -> [Int] {
+    guard let cgs, let f = cgs.spacesFor else { return [] }
+    return (f(cgs.conn, 0x7, [id] as CFArray)?.takeRetainedValue() as? [Int]) ?? []
+}
+
+/// Attach our own windows to exactly one space, whether or not it is the active one.
+/// Returns false when the window server does not offer the call.
+@discardableResult
+func pin(windows ids: [Int], to space: Int) -> Bool {
+    guard let cgs, let add = cgs.add, let remove = cgs.remove else { return false }
+    for id in ids {
+        let now = spaces(ofWindow: id)
+        if now == [space] { continue }
+        add(cgs.conn, [id] as CFArray, [space] as CFArray)
+        let stale = now.filter { $0 != space }
+        if !stale.isEmpty { remove(cgs.conn, [id] as CFArray, stale as CFArray) }
+    }
+    return true
 }
 
 extension NSScreen {
@@ -159,13 +202,17 @@ final class CornerWindow: NSPanel {
     override func constrainFrameRect(_ frameRect: NSRect, to screen: NSScreen?) -> NSRect { frameRect }
 }
 
-/// One pair of corners bound to one space (created while that space is active).
+/// One pair of corners pinned to one space. Pairs exist for every full-screen
+/// space at once, so the corners are already in place when that space appears,
+/// whichever app has the focus.
 final class SpaceCorners {
     let left = CornerWindow(side: .left)
     let right = CornerWindow(side: .right)
-    let displayID: CGDirectDisplayID
+    let spaceID: Int
+    var displayID: CGDirectDisplayID
     var hidden = false
-    init(displayID: CGDirectDisplayID) { self.displayID = displayID }
+    private var ordered = false
+    init(spaceID: Int, displayID: CGDirectDisplayID) { self.spaceID = spaceID; self.displayID = displayID }
 
     func layout(on screen: NSScreen, top: CGFloat, settings s: Settings) {
         let e = cornerExtent(radius: s.radius, continuous: s.continuous)
@@ -178,13 +225,23 @@ final class SpaceCorners {
             if w.frame != frame { w.setFrame(frame, display: true) }
         }
     }
-    /// Only ever called while this pair's space is the active one, so ordering
-    /// in attaches the windows to that space.
-    func orderIn() { left.orderFrontRegardless(); right.orderFrontRegardless(); hidden = false }
+
+    /// Order the windows in (invisible) and attach them to this pair's space.
+    /// Checked on every refresh: a window that drifted to another space is moved back.
+    func attach() {
+        if !ordered {
+            for w in [left, right] { w.alphaValue = 0; w.orderFrontRegardless() }
+            ordered = true
+        }
+        pin(windows: [left.windowNumber, right.windowNumber], to: spaceID)
+        let a: CGFloat = hidden ? 0 : 1
+        for w in [left, right] where w.alphaValue != a { w.alphaValue = a }
+    }
     func setHidden(_ h: Bool) {
         guard h != hidden else { return }
         hidden = h
-        if h { left.orderOut(nil); right.orderOut(nil) } else { orderIn() }
+        let a: CGFloat = h ? 0 : 1
+        for w in [left, right] { w.alphaValue = a }
     }
     func close() { left.orderOut(nil); right.orderOut(nil); left.close(); right.close() }
 }
@@ -220,13 +277,17 @@ final class DisplayCorners {
 final class Controller: NSObject, NSApplicationDelegate {
     var pairs: [Int: SpaceCorners] = [:]       // keyed by space ID
     var displayCorners: [CGDirectDisplayID: DisplayCorners] = [:]
+    var lastTop: [CGDirectDisplayID: CGFloat] = [:]   // last measured content top per display
     var timer: Timer?
+    var pollInterval: TimeInterval = 0
     var asleep = false
 
     func applicationDidFinishLaunching(_ n: Notification) {
         let ws = NSWorkspace.shared.notificationCenter
         for name in [NSWorkspace.activeSpaceDidChangeNotification, NSWorkspace.didActivateApplicationNotification,
-                     NSWorkspace.didWakeNotification, NSWorkspace.screensDidWakeNotification] {
+                     NSWorkspace.didLaunchApplicationNotification, NSWorkspace.didTerminateApplicationNotification,
+                     NSWorkspace.didWakeNotification, NSWorkspace.screensDidWakeNotification,
+                     NSWorkspace.sessionDidBecomeActiveNotification] {
             ws.addObserver(self, selector: #selector(refreshSoon), name: name, object: nil)
         }
         ws.addObserver(self, selector: #selector(didSleep), name: NSWorkspace.screensDidSleepNotification, object: nil)
@@ -237,7 +298,7 @@ final class Controller: NSObject, NSApplicationDelegate {
         refresh()
     }
 
-    @objc func didSleep() { asleep = true; setPolling(false) }
+    @objc func didSleep() { asleep = true; setPolling(0) }
 
     @objc func refreshSoon() {
         asleep = false
@@ -246,41 +307,51 @@ final class Controller: NSObject, NSApplicationDelegate {
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in self?.refresh() }
     }
 
-    /// Polling only while corners are on screen (menu bar auto-hide, Dock overlays, settings edits).
-    func setPolling(_ on: Bool) {
-        if on, timer == nil {
-            let t = Timer(timeInterval: 1.5, repeats: true) { [weak self] _ in self?.refresh() }
-            t.tolerance = 0.5
-            RunLoop.main.add(t, forMode: .common)
-            timer = t
-        } else if !on {
-            timer?.invalidate(); timer = nil
-        }
+    /// Fast polling while a full-screen space is on screen (menu bar reveal, Dock
+    /// overlays), slow polling otherwise (new full-screen spaces, settings edits).
+    func setPolling(_ interval: TimeInterval) {
+        guard interval != pollInterval else { return }
+        timer?.invalidate(); timer = nil
+        pollInterval = interval
+        guard interval > 0 else { return }
+        let t = Timer(timeInterval: interval, repeats: true) { [weak self] _ in self?.refresh() }
+        t.tolerance = interval / 3
+        RunLoop.main.add(t, forMode: .common)
+        timer = t
     }
 
-    /// Top of the content area: below the menu bar / notch strip.
-    func contentTop(for screen: NSScreen, windows: [[String: Any]]) -> CGFloat {
+    /// Menu bar height of a display (the black strip of a full-screen space on a notched Mac).
+    func menuBarHeight(_ screen: NSScreen) -> CGFloat {
+        let gap = screen.frame.maxY - screen.visibleFrame.maxY
+        return max(gap > 0 && gap < 100 ? gap : 0, screen.safeAreaInsets.top)
+    }
+
+    /// Top of the content area of a space: where its app windows start, below
+    /// the menu bar / notch strip. Measured from the apps that own the space,
+    /// not from the frontmost app, so the result does not depend on focus.
+    func contentTop(for screen: NSScreen, space: SpaceInfo, windows: [[String: Any]]) -> CGFloat {
         let primaryH = NSScreen.screens.first?.frame.height ?? screen.frame.height
-        // CG window coordinates are top-left based on the primary display.
-        let sx = screen.frame.minX, sTop = primaryH - screen.frame.maxY, sw = screen.frame.width
-        let frontPID = NSWorkspace.shared.frontmostApplication?.processIdentifier
-        var menuBar: CGFloat = 0
-        var appTop: CGFloat?
+        // CG window coordinates are top-left based on the primary display. Windows of
+        // inactive spaces keep their y but are shifted sideways, so x is not checked.
+        let sTop = primaryH - screen.frame.maxY
+        let pids = space.fullscreen ? space.pids
+                                    : Set([NSWorkspace.shared.frontmostApplication?.processIdentifier].compactMap { $0 })
+        var top: CGFloat?
         for w in windows {
-            guard let b = w[kCGWindowBounds as String] as? [String: CGFloat],
-                  let layer = w[kCGWindowLayer as String] as? Int else { continue }
-            let x = b["X"] ?? 0, y = b["Y"] ?? 0, wd = b["Width"] ?? 0, h = b["Height"] ?? 0
-            guard abs(x - sx) < 1, abs(wd - sw) < 1 else { continue }
-            let owner = w[kCGWindowOwnerName as String] as? String
-            if layer == Int(CGWindowLevelForKey(.mainMenuWindow)), owner == "Window Server", abs(y - sTop) < 1, h < 80 {
-                menuBar = max(menuBar, h)
-            }
-            if layer == 0, let pid = w[kCGWindowOwnerPID as String] as? Int32, pid == frontPID, y - sTop >= 0, y - sTop < 100 {
-                appTop = min(appTop ?? .greatestFiniteMagnitude, y - sTop)
-            }
+            guard let pid = w[kCGWindowOwnerPID as String] as? Int32, pids.contains(pid),
+                  (w[kCGWindowLayer as String] as? Int) == 0,
+                  let b = w[kCGWindowBounds as String] as? [String: CGFloat] else { continue }
+            let y = (b["Y"] ?? 0) - sTop, wd = b["Width"] ?? 0, h = b["Height"] ?? 0
+            // A full-screen (or Split View) window: tall, wide, starting in the top strip.
+            guard h >= screen.frame.height * 0.6, wd >= screen.frame.width * 0.25, y >= 0, y < 120 else { continue }
+            top = min(top ?? .greatestFiniteMagnitude, y)
         }
-        if let appTop { return appTop }
-        return max(menuBar, screen.safeAreaInsets.top)
+        if space.fullscreen {
+            if let top { lastTop[screen.displayID] = top; return top }
+            return lastTop[screen.displayID] ?? menuBarHeight(screen)
+        }
+        // Normal desktop ("everywhere" mode): below the menu bar.
+        return menuBarHeight(screen)
     }
 
     /// Mission Control / Launchpad fallback: a Dock window covering THIS screen.
@@ -289,6 +360,7 @@ final class Controller: NSObject, NSApplicationDelegate {
         let sTop = primaryH - screen.frame.maxY
         return windows.contains { w in
             guard (w[kCGWindowOwnerName as String] as? String) == "Dock",
+                  (w[kCGWindowIsOnscreen as String] as? Bool) == true,
                   let layer = w[kCGWindowLayer as String] as? Int, layer > 0, layer != 20,
                   let b = w[kCGWindowBounds as String] as? [String: CGFloat] else { return false }
             return abs((b["X"] ?? -1) - screen.frame.minX) < 1 && abs((b["Y"] ?? -1) - sTop) < 1
@@ -299,18 +371,10 @@ final class Controller: NSObject, NSApplicationDelegate {
     func refresh() {
         let s = Settings.load()
         let screens = NSScreen.screens
-        let current = currentSpaces()
-
-        // Drop pairs whose space was closed, or whose display is gone.
-        let existing = allSpaceIDs()
-        let liveDisplays = Set(screens.map(\.displayID))
-        for (id, p) in pairs where (!existing.isEmpty && !existing.contains(id)) || !liveDisplays.contains(p.displayID) {
-            p.close(); pairs[id] = nil
-        }
         guard s.enabled else {
             pairs.values.forEach { $0.close() }; pairs.removeAll()
             displayCorners.values.forEach { $0.close() }; displayCorners.removeAll()
-            setPolling(false); return
+            setPolling(asleep ? 0 : 5); return
         }
         // Displays without a notch: optional rounded corners on all four edges.
         let flat = s.displays ? screens.filter { $0.safeAreaInsets.top == 0 } : []
@@ -321,34 +385,33 @@ final class Controller: NSObject, NSApplicationDelegate {
             displayCorners[screen.displayID] = d
             d.show(on: screen, settings: s)
         }
-        // Settings changes (radius, everywhere off) apply to pairs on other spaces too.
-        let activeIDs = Set(current.values.map(\.id))
-        for (id, p) in pairs where !activeIDs.contains(id) {
-            if s.onlyFullscreen, current.values.first(where: { $0.id == id }) == nil,
-               let screen = screens.first(where: { $0.displayID == p.displayID }) {
-                p.layout(on: screen, top: max(screen.safeAreaInsets.top, 24), settings: s)
-            }
-        }
 
-        var anyShown = false
-        var windows: [[String: Any]]?
-        for screen in screens {
-            guard let uuid = screen.uuidString, let sp = current[uuid] else { continue }
-            let wanted = (sp.fullscreen || !s.onlyFullscreen) && !flatIDs.contains(screen.displayID)
-            if !wanted { if let p = pairs[sp.id] { p.close(); pairs[sp.id] = nil }; continue }
-            if windows == nil {
-                windows = (CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID)
-                           as? [[String: Any]]) ?? []
-            }
-            let isNew = pairs[sp.id] == nil
-            let p = pairs[sp.id] ?? SpaceCorners(displayID: screen.displayID)
-            pairs[sp.id] = p
-            p.layout(on: screen, top: contentTop(for: screen, windows: windows!), settings: s)
-            if isNew { p.orderIn() }
-            p.setHidden(dockOverlayVisible(on: screen, windows: windows!))
-            anyShown = true
+        // Which spaces get corners: every full-screen space of every notched display,
+        // plus normal desktops in "everywhere" mode. All of them, not only the visible ones.
+        let byUUID = Dictionary(screens.compactMap { sc in sc.uuidString.map { ($0, sc) } }, uniquingKeysWith: { a, _ in a })
+        var wanted: [(SpaceInfo, NSScreen)] = []
+        for sp in managedSpaces() {
+            guard let screen = byUUID[sp.display], !flatIDs.contains(screen.displayID),
+                  sp.fullscreen || !s.onlyFullscreen else { continue }
+            wanted.append((sp, screen))
         }
-        setPolling(anyShown && !asleep)
+        let wantedIDs = Set(wanted.map(\.0.id))
+        for (id, p) in pairs where !wantedIDs.contains(id) { p.close(); pairs[id] = nil }
+        guard !wanted.isEmpty else { setPolling(asleep ? 0 : 5); return }
+
+        let windows = (CGWindowListCopyWindowInfo([.optionAll, .excludeDesktopElements], kCGNullWindowID)
+                       as? [[String: Any]]) ?? []
+        var fullscreenOnScreen = false
+        for (sp, screen) in wanted {
+            let p = pairs[sp.id] ?? SpaceCorners(spaceID: sp.id, displayID: screen.displayID)
+            pairs[sp.id] = p
+            p.displayID = screen.displayID
+            p.layout(on: screen, top: contentTop(for: screen, space: sp, windows: windows), settings: s)
+            if sp.current { p.setHidden(dockOverlayVisible(on: screen, windows: windows)) }
+            p.attach()
+            if sp.current { fullscreenOnScreen = true }
+        }
+        setPolling(asleep ? 0 : (fullscreenOnScreen ? 1.5 : 5))
     }
 }
 
